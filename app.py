@@ -7,29 +7,48 @@ from flask import Flask, flash, jsonify, redirect, render_template, request, ses
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import UniqueConstraint, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.pool import NullPool
 from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
 app.secret_key = os.getenv("SECRET_KEY", "local-development-secret-change-me")
 
-# LOCAL: no DATABASE_URL -> SQLite file in this project folder.
-# VERCEL: set DATABASE_URL to your hosted PostgreSQL connection string.
-database_url = os.getenv("DATABASE_URL")
+# LOCAL: no cloud variable -> SQLite.
+# VERCEL: Neon provides DATABASE_URL and DATABASE_URL_UNPOOLED.
+# Prefer the unpooled URL because each Vercel invocation is short-lived.
+database_url = (
+    os.getenv("DATABASE_URL_UNPOOLED")
+    or os.getenv("DATABASE_URL")
+)
+
 if database_url and database_url.startswith("postgres://"):
-    database_url = database_url.replace("postgres://", "postgresql+psycopg://", 1)
+    database_url = database_url.replace(
+        "postgres://",
+        "postgresql+psycopg://",
+        1,
+    )
 elif database_url and database_url.startswith("postgresql://"):
-    database_url = database_url.replace("postgresql://", "postgresql+psycopg://", 1)
+    database_url = database_url.replace(
+        "postgresql://",
+        "postgresql+psycopg://",
+        1,
+    )
+
+using_postgres = bool(database_url)
 
 if not database_url:
     database_url = "sqlite:///kiddo_learning.db"
 
+engine_options = {"pool_pre_ping": True}
+
+# Serverless functions should not keep long-lived local connection pools.
+if using_postgres and os.getenv("VERCEL") == "1":
+    engine_options["poolclass"] = NullPool
+
 app.config.update(
     SQLALCHEMY_DATABASE_URI=database_url,
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
-    SQLALCHEMY_ENGINE_OPTIONS={
-        "pool_pre_ping": True,
-        "pool_recycle": 300,
-    },
+    SQLALCHEMY_ENGINE_OPTIONS=engine_options,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.getenv("VERCEL") == "1",
@@ -74,7 +93,8 @@ class Progress(db.Model):
     )
 
 
-with app.app_context():
+def initialize_database() -> None:
+    """Create missing tables without doing network work during module import."""
     db.create_all()
 
 
@@ -86,11 +106,21 @@ def home():
 @app.route("/health")
 def health():
     try:
+        initialize_database()
         db.session.execute(select(1))
-        return jsonify({"ok": True, "database": "connected"})
-    except SQLAlchemyError as error:
+        return jsonify({
+            "ok": True,
+            "database": "connected",
+            "driver": "postgresql" if using_postgres else "sqlite",
+        })
+    except Exception as error:
+        db.session.rollback()
         app.logger.exception("Health check failed: %s", error)
-        return jsonify({"ok": False, "database": "disconnected"}), 500
+        return jsonify({
+            "ok": False,
+            "database": "disconnected",
+            "error": str(error),
+        }), 500
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -121,6 +151,7 @@ def register():
         )
 
         try:
+            initialize_database()
             db.session.add(user)
             db.session.commit()
             flash("Account created. You can now log in.")
@@ -145,6 +176,7 @@ def login():
         passcode = request.form.get("passcode", "").strip()
 
         try:
+            initialize_database()
             user = db.session.scalar(select(User).where(User.phone == phone))
             if user and check_password_hash(user.passcode_hash, passcode):
                 session.clear()
@@ -167,6 +199,7 @@ def dashboard():
     progress = {name: 0 for name in ("alphabet", "numbers", "colors", "shapes", "candies")}
 
     try:
+        initialize_database()
         rows = db.session.scalars(
             select(Progress).where(Progress.user_id == session["user_id"])
         ).all()
@@ -214,6 +247,7 @@ def save_progress():
     score = max(0, min(score, 100))
 
     try:
+        initialize_database()
         row = db.session.scalar(
             select(Progress).where(
                 Progress.user_id == session["user_id"],
